@@ -8,14 +8,15 @@
   -- stock WSL2 kernels don't have it), installs Waydroid, and applies every
   fix needed for headless/scripted launch to work reliably:
     - modprobe called per-module (multi-arg form silently breaks networking)
-    - /mnt/shared_memory pre-mounted at boot (fixes WSLg "[WARN:COPY MODE]"
-      black-window bug)
+    - any /mnt/shared_memory tmpfs REMOVED (mounting one there breaks WSLg's
+      buffer sharing and forces "[WARN:COPY MODE]", which renders every
+      window solid black)
     - vmIdleTimeout=-1 (WSL tears down the whole VM ~60s after the last
       wsl.exe connection closes otherwise, killing the session mid-boot)
     - Waydroid's auto-suspend-on-blur patched off (it freezes the container
       the instant its window loses focus, including mid-boot)
-    - per-app Waydroid .desktop shortcuts moved aside (Windows Start Menu
-      icon indexing races WSLg startup against the shared_memory fix)
+    - per-app Waydroid .desktop shortcuts moved aside (keeps a dozen Android
+      app icons out of the Windows Start Menu)
     - launcher scripts wait for Android's actual "ready" signal before
       showing the UI, instead of a fixed guess
 
@@ -67,6 +68,13 @@ function Write-Warn2($msg) { Write-Host "!!  $msg" -ForegroundColor Yellow }
 
 function Invoke-Wsl {
     param([string[]]$WslArgs, [switch]$AllowFail)
+    # This .ps1 is CRLF on Windows, so any multi-line string literal (e.g. a
+    # here-string holding a bash script) carries CR characters. bash treats CR
+    # as part of the token: a heredoc opened with << "EOF" looks for a line
+    # equal to "EOF<CR>" and never finds it, failing with
+    #   warning: here-document delimited by end-of-file (wanted `EOF)
+    # Strip CR so the payload is what a Linux shell expects.
+    $WslArgs = @($WslArgs | ForEach-Object { $_ -replace "`r`n", "`n" -replace "`r", "" })
     Write-Info "wsl $($WslArgs -join ' ')"
     $out = & wsl @WslArgs 2>&1
     $code = $LASTEXITCODE
@@ -154,14 +162,18 @@ if (-not $SkipKernelBuild) {
         "mkdir -p ~/src && cd ~/src && rm -rf wsl-kernel && git clone --depth 1 --branch $exactTag https://github.com/microsoft/WSL2-Linux-Kernel.git wsl-kernel")
 
     Write-Step "Configuring kernel (enabling CONFIG_ANDROID_BINDER_IPC / CONFIG_ANDROID_BINDERFS)"
-    Invoke-Wsl @("-d", $DistroName, "-e", "bash", "-c",
-        "cd ~/src/wsl-kernel && zcat /proc/config.gz > .config && " +
-        "./scripts/config --set-val CONFIG_ANDROID_BINDER_IPC y " +
-        "--set-val CONFIG_ANDROID_BINDERFS y " +
-        "--set-str CONFIG_ANDROID_BINDER_DEVICES 'binder,hwbinder,vndbinder' " +
-        "--set-val CONFIG_ANDROID_BINDER_IPC_RUST n " +
-        "--set-val CONFIG_ANDROID_BINDER_ALLOC_KUNIT_TEST n && " +
-        "yes '' | make olddefconfig")
+    # NOTE: build the command string in a variable first. Inside an @(...)
+    # array literal a newline separates elements, so a trailing "+" does NOT
+    # continue the expression -- each fragment becomes its own argv entry and
+    # bash -c only receives the first one.
+    $configCmd = "cd ~/src/wsl-kernel && zcat /proc/config.gz > .config && " `
+        + "./scripts/config --set-val CONFIG_ANDROID_BINDER_IPC y " `
+        + "--set-val CONFIG_ANDROID_BINDERFS y " `
+        + "--set-str CONFIG_ANDROID_BINDER_DEVICES 'binder,hwbinder,vndbinder' " `
+        + "--set-val CONFIG_ANDROID_BINDER_IPC_RUST n " `
+        + "--set-val CONFIG_ANDROID_BINDER_ALLOC_KUNIT_TEST n && " `
+        + "yes '' | make olddefconfig"
+    Invoke-Wsl @("-d", $DistroName, "-e", "bash", "-c", $configCmd)
 
     Write-Step "Building kernel + modules (10-20 min depending on CPU)"
     Invoke-Wsl @("-d", $DistroName, "-e", "bash", "-c",
@@ -216,7 +228,7 @@ if (-not $SkipKernelBuild) {
     Write-Info "Wrote $wslConfigPath"
 
     # ------------------------------------------------------------------
-    Write-Step "Configuring /etc/wsl.conf (systemd + shared_memory boot fix)"
+    Write-Step "Configuring /etc/wsl.conf (systemd; removing any shared_memory tmpfs hook)"
     $wslConfBackupCmd = "test -f /etc/wsl.conf && cp /etc/wsl.conf /etc/wsl.conf.bak-`$(date +%Y%m%d-%H%M%S) || true"
     Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c", $wslConfBackupCmd)
 
@@ -230,7 +242,15 @@ if os.path.exists(path):
 if not cp.has_section("boot"):
     cp.add_section("boot")
 cp.set("boot", "systemd", "true")
-cp.set("boot", "command", "mkdir -p /mnt/shared_memory && mount -t tmpfs tmpfs /mnt/shared_memory")
+# Earlier versions of this installer mounted a tmpfs at /mnt/shared_memory
+# here, believing it fixed WSLg's black-window bug. It does the opposite:
+# the tmpfs shadows the shared-memory transport WSLg uses to hand buffers to
+# the Windows RDP client, so WSLg falls back to "[WARN:COPY MODE]" and every
+# window renders solid black. Strip the hook if a previous run installed it.
+old = cp.get("boot", "command", fallback="")
+if "shared_memory" in old:
+    cp.remove_option("boot", "command")
+    print("removed stale shared_memory boot hook")
 with open(path, "w") as f:
     cp.write(f)
 print("wrote /etc/wsl.conf")
@@ -268,6 +288,22 @@ if ($waydroidInstalled -match "OK") {
         "apt-get update -y && apt-get install -y waydroid")
 }
 
+# Separate from the waydroid install above on purpose: that block is skipped
+# entirely when waydroid is already present, which would silently leave weston
+# missing on an upgrade or a re-run. The launcher hard-depends on it.
+Write-Step "Installing Weston (nested compositor the launcher runs Android inside)"
+$westonInstalled = & wsl -d $DistroName -e bash -c "command -v weston >/dev/null && echo OK"
+if ($westonInstalled -match "OK") {
+    Write-Info "Weston already installed."
+} else {
+    Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c",
+        "apt-get update -y && apt-get install -y weston")
+}
+$westonCheck = & wsl -d $DistroName -e bash -c "command -v weston >/dev/null && echo OK"
+if ($westonCheck -notmatch "OK") {
+    throw "weston is required by the launcher (it runs Android inside a nested compositor) but is not installed and could not be installed automatically. Install it manually: wsl -d $DistroName -u root -e apt-get install -y weston"
+}
+
 $waydroidInited = & wsl -d $DistroName -e bash -c "test -f /var/lib/waydroid/waydroid.cfg && echo OK"
 if ($waydroidInited -match "OK") {
     Write-Info "Waydroid already initialized (/var/lib/waydroid/waydroid.cfg exists)."
@@ -286,10 +322,6 @@ Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c",
 Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c",
     "test -f /var/lib/waydroid/waydroid.cfg && sed -i 's/^suspend_action = .*/suspend_action = none/' /var/lib/waydroid/waydroid.cfg || true")
 
-Write-Step "Moving per-app Waydroid .desktop shortcuts aside (avoids a Windows Start Menu icon-indexing race)"
-Invoke-Wsl @("-d", $DistroName, "-e", "bash", "-c",
-    "mkdir -p ~/.local/share/applications-disabled && mv ~/.local/share/applications/waydroid.*.desktop ~/.local/share/applications-disabled/ 2>/dev/null; true")
-
 # ---------------------------------------------------------------------------
 Write-Step "Installing launcher scripts into WSL (/opt/waydroid-launcher)"
 # Fixed, user-independent path: Start-Waydroid.bat invokes the root scripts
@@ -298,11 +330,11 @@ Write-Step "Installing launcher scripts into WSL (/opt/waydroid-launcher)"
 # install location can't be found by both. /opt is readable+executable by
 # everyone regardless of which user invokes it.
 Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c", "mkdir -p /opt/waydroid-launcher && chmod 755 /opt/waydroid-launcher")
-foreach ($f in @("waydroid-start-root.sh","waydroid-start-user.sh","waydroid-stop-root.sh","waydroid-stop-user.sh")) {
+foreach ($f in @("waydroid-start-root.sh","waydroid-start-user.sh","waydroid-stop-root.sh","waydroid-stop-user.sh","waydroid-post-boot.sh")) {
     $srcWin = Join-Path $TemplatesDir $f
     $srcWsl = ConvertTo-WslPath $srcWin
     Invoke-Wsl @("-d", $DistroName, "-u", "root", "-e", "bash", "-c",
-        "cp '$srcWsl' /opt/waydroid-launcher/$f && chmod 755 /opt/waydroid-launcher/$f")
+        "tr -d '\r' < '$srcWsl' > /opt/waydroid-launcher/$f && chmod 755 /opt/waydroid-launcher/$f")
 }
 Write-Info "Launcher scripts installed."
 
@@ -368,6 +400,20 @@ if (-not $SkipSmokeTest) {
     & (Join-Path $InstallRoot "Stop-Waydroid.bat") | Out-Null
 } else {
     Write-Step "Skipping smoke test (-SkipSmokeTest)"
+}
+
+# ---------------------------------------------------------------------------
+# Deliberately last. Waydroid generates these per-app .desktop files when a
+# session first starts, so running this before the smoke test (as this script
+# used to) matched nothing and left every Android app in the Start Menu --
+# exactly the icon-indexing race the step exists to avoid.
+Write-Step "Moving per-app Waydroid .desktop shortcuts aside (avoids a Windows Start Menu icon-indexing race)"
+Invoke-Wsl @("-d", $DistroName, "-e", "bash", "-c",
+    "mkdir -p ~/.local/share/applications-disabled && mv ~/.local/share/applications/waydroid.*.desktop ~/.local/share/applications-disabled/ 2>/dev/null; true")
+$disabledCount = (& wsl -d $DistroName -e bash -c "ls ~/.local/share/applications-disabled/waydroid.*.desktop 2>/dev/null | wc -l").Trim()
+Write-Info "$disabledCount per-app shortcut(s) moved aside."
+if ($SkipSmokeTest -and $disabledCount -eq "0") {
+    Write-Warn2 "No session has run yet (-SkipSmokeTest), so the per-app shortcuts do not exist to move. If Android app icons appear in your Start Menu after the first launch, re-run this installer or move them manually."
 }
 
 # ---------------------------------------------------------------------------
